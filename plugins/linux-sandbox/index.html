@@ -15,7 +15,7 @@ html,body{height:100%}
 body{
   margin:0;background:var(--bg);color:var(--fg);
   font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','PingFang SC','Microsoft YaHei',system-ui,sans-serif;
-  font-size:12.5px;display:flex;flex-direction:column;overflow:hidden;
+  font-size:12.5px;display:flex;flex-direction:column;overflow:hidden;position:relative;
 }
 button{font-family:inherit}
 
@@ -53,8 +53,23 @@ button{font-family:inherit}
 .stat-foot b{color:var(--fg);font-weight:600}
 
 /* ── 任务管理器 ── */
-.taskmgr{flex-shrink:0;display:none;margin:12px 14px 0;max-height:200px;border:1px solid var(--line);border-radius:12px;background:var(--panel);overflow:hidden;flex-direction:column}
-.taskmgr.open{display:flex}
+/* 2026-12-11（用户反馈「UI 无法对齐」）：
+   原来 flex-shrink:0 + max-height:200px 会把终端挤扁（iframe 只有 620px 高）。
+   改成绝对定位浮层：盖在终端上方，不参与布局，展开/收起都不影响终端高度。 */
+.taskmgr{
+  position:absolute; left:14px; right:14px; top:150px; z-index:30;
+  max-height:min(300px, calc(100% - 190px));
+  display:flex; flex-direction:column;
+  border:1px solid rgba(255,255,255,.10); border-radius:12px;
+  background:var(--panel); overflow:hidden;
+  box-shadow:0 16px 48px rgba(0,0,0,.55), 0 2px 8px rgba(0,0,0,.4);
+  visibility:hidden; opacity:0;
+  transform:translateY(-6px) scale(.985);
+  transform-origin:center top;
+  transition:opacity .2s cubic-bezier(.32,.72,0,1), transform .22s cubic-bezier(.32,.72,0,1), visibility .22s;
+  pointer-events:none;
+}
+.taskmgr.open{ visibility:visible; opacity:1; transform:none; pointer-events:auto; }
 .tm-head{flex-shrink:0;display:flex;align-items:center;gap:8px;padding:6px 12px;border-bottom:1px solid rgba(255,255,255,.06)}
 .tm-head svg{width:12px;height:12px;color:var(--brand)}
 .tm-title{font-size:11px;font-weight:500;color:#C8CDD3}
@@ -361,18 +376,45 @@ button{font-family:inherit}
   }
 
   /* ── 电源 ── */
+  /* 2026-12-11（用户反馈「开机一直失败」）：
+     后端启动 QEMU 要 10-15 秒，但原来 power() 一返回就 loadStats，
+     此时 VM 还没起完 → 状态仍是「已停止」，看起来像开机失败。
+     改成：拿到 ok 后轮询状态（每秒一次，最多 30 次），直到 running 与预期一致。 */
   function power(){
     var running = !!(state.stats && state.stats.running);
     var action = running ? 'shutdown' : 'start';
-    addLine('meta', action === 'start' ? '正在开机…' : '正在关机…');
+    var want = action === 'start';
+    addLine('meta', action === 'start' ? '正在开机（约 10-15 秒）…' : '正在关机…');
     powerBtn.disabled = true;
+
     api('/api/panel/linux-power', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: action })
     }).then(function(d){
       if (d && d.note) addLine('meta', d.note);
-      return loadStats();
+      if (d && d.ok === false) {
+        addLine('err', '电源操作失败' + (d.note ? '：' + d.note : ''));
+        return null;
+      }
+      /* 轮询直到状态到位 */
+      var tries = 0;
+      return new Promise(function(resolve){
+        var timer = setInterval(function(){
+          tries++;
+          api('/api/panel/linux-stats').then(function(st){
+            renderStats(st);
+            if (!!st.running === want || tries >= 30) {
+              clearInterval(timer);
+              if (!!st.running !== want) addLine('err', '状态未在预期时间内切换，请稍后点刷新');
+              else addLine('meta', want ? '已开机' : '已关机');
+              resolve(st);
+            }
+          }).catch(function(){
+            if (tries >= 30) { clearInterval(timer); resolve(null); }
+          });
+        }, 1000);
+      });
     }).catch(function(e){
       addLine('err', '电源操作失败：' + e.message);
     }).then(function(){
